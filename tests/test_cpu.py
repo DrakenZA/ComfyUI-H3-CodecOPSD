@@ -19,7 +19,7 @@ args.cpu = True
 import torch
 import comfy.ops
 from comfy.model_patcher import ModelPatcher
-from comfy.ldm.minimax.model import MiniMaxH3Model, PackedLayout
+from comfy.ldm.minimax.model import MLP, MiniMaxH3Model, PackedLayout
 from safetensors.torch import save_file
 from tempfile import TemporaryDirectory
 
@@ -91,6 +91,29 @@ class CPUChecks(unittest.TestCase):
             self.assertNotIn(packing.MASK, baseline[0][1]["minimax_refs"][0])
             self.assertEqual(calls,[(torch.uint8,(3,64,64)),(torch.uint8,(5,3,64,64))])
 
+        # prune_qwen on: the Qwen forward patch is installed (this fake CLIP never calls it, so the node
+        # must stop with its own "skipped" error rather than fail while building the patch).
+        class Patcher:
+            def __init__(self):
+                self.patches = {}
+            def get_model_object(self, key):
+                return object() if key.endswith("transformer") else (lambda *a, **k: None)
+            def add_object_patch(self, key, value):
+                self.patches[key] = value
+        class QwenClip(Clip):
+            patcher = Patcher()
+            def clone(self):
+                return self
+        def gaze_vlm(rgb, **kwargs):
+            result = gaze(rgb, **kwargs)
+            return SimpleNamespace(keep=result.keep, vlm_keep=result.keep)
+        clip = QwenClip()
+        with patch.object(nodes,"patch_model",return_value="patched"), patch(
+                "codecopsd_test_package.vendor.codec_gazer.gaze",gaze_vlm):
+            with self.assertRaisesRegex(ValueError,"skipped the CodecOPSD Qwen patch"):
+                nodes.CodecOPSDReference.execute(enabled=True,**dict(args,clip=clip,prune_qwen=True))
+        self.assertTrue(callable(clip.patcher.patches["qwen3vl_32b.transformer.forward"]))
+
     def test_native_forward_both_stages(self):
         torch.manual_seed(7)
         dit = MiniMaxH3Model(hidden_size=16,num_layers=2,token_refiner_num_layers=0,
@@ -158,9 +181,7 @@ class CPUChecks(unittest.TestCase):
             b.attn = torch.nn.Module()
             b.attn.qkv_proj = torch.nn.Linear(2,6,bias=False)
             b.attn.out_proj = torch.nn.Linear(2,2,bias=False)
-            b.mlp = torch.nn.Module()
-            b.mlp.fc1 = torch.nn.Linear(2,4,bias=False)
-            b.mlp.fc2 = torch.nn.Linear(2,2,bias=False)
+            b.mlp = MLP(2,2,operations=torch.nn)
             return b
         holder = torch.nn.Module()
         holder.diffusion_model = torch.nn.Module()
@@ -181,10 +202,13 @@ class CPUChecks(unittest.TestCase):
             adapter.attach_adapter(patcher,path,1.)
         x = torch.tensor([[1.,2.]]*4)
         qkv,fc1 = blocks[0].attn.qkv_proj,blocks[0].mlp.fc1
+        mlp = blocks[0].mlp
         last = blocks[-1].attn.qkv_proj
         with torch.inference_mode():
             base = [layer(x) for layer in (qkv,fc1,last)]
+            base_mlp = mlp(x)
             patcher.patch_model(load_weights=False)
+            torch.testing.assert_close(mlp(x), base_mlp)  # no active references: native path untouched
             token = packing.ACTIVE_REFS.set(((1,3),))
             try:
                 for layer,before,expected in zip((qkv,fc1,last),base,
@@ -192,6 +216,13 @@ class CPUChecks(unittest.TestCase):
                     delta = layer(x)-before
                     torch.testing.assert_close(delta[[0,3]],torch.zeros_like(delta[[0,3]]))
                     torch.testing.assert_close(delta[1], torch.tensor(expected,dtype=x.dtype))
+                # The fused fc2 runs on every row; its update (B = [6, 7]) lands on the reference rows only.
+                gate,value = fc1(x).chunk(2,dim=-1)
+                act = torch.nn.functional.silu(gate)*value
+                expected = mlp.fc2(act)
+                expected[1:3] += act[1:3,:1]*torch.tensor([6.,7.])
+                torch.testing.assert_close(mlp(x), expected)
+                torch.testing.assert_close(mlp(x)[[0,3]], base_mlp[[0,3]])
             finally:
                 packing.ACTIVE_REFS.reset(token)
                 patcher.unpatch_model(unpatch_weights=False)

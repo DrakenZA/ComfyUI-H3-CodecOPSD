@@ -9,7 +9,7 @@ from comfy_extras.nodes_minimax_h3 import MiniMaxH3ReferenceToVideo
 
 from .adapter import attach_adapter
 from .packing import MASK, TEXT, SparseForward, filtered_rows
-from .vision import prune_qwen, vision_blocks
+from .vision import prune_qwen as qwen_pruning_forward, vision_blocks
 
 LOG = logging.getLogger(__name__)
 NONE = "(pruning only)"
@@ -104,7 +104,7 @@ class CodecOPSDReference(io.ComfyNode):
             except AttributeError as exc:
                 raise ValueError("Qwen pruning needs the native MiniMax H3 CLIP. Disable prune_qwen for other encoders.") from exc
             forward = clip.patcher.get_model_object(key + ".forward")
-            clip.patcher.add_object_patch(key + ".forward", prune_qwen(qwen, forward, encoder.blocks, text_record))
+            clip.patcher.add_object_patch(key + ".forward", qwen_pruning_forward(qwen, forward, encoder.blocks, text_record))
         positive, latent = MiniMaxH3ReferenceToVideo.execute(clip=clip, vae=encoder, **inputs).result
         if prune_qwen and not text_record:
             raise ValueError("The text encoder skipped the CodecOPSD Qwen patch. Use native H3 CLIP or disable prune_qwen.")
