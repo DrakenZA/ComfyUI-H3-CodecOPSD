@@ -1,5 +1,4 @@
 imageio-ffmpeg==0.7.0
-PyYAML
 codecopsd-codec @ https://github.com/Kiteretsu77/CodecOPSD/releases/download/v0.1.0/codecopsd_codec-0.1.0-cp310-abi3-linux_x86_64.whl ; sys_platform == "linux" and platform_machine == "x86_64"
 codecopsd-codec @ https://github.com/Kiteretsu77/CodecOPSD/releases/download/v0.1.0/codecopsd_codec-0.1.0-cp310-abi3-linux_aarch64.whl ; sys_platform == "linux" and platform_machine == "aarch64"
 
