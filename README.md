@@ -25,7 +25,9 @@ The package uses the authors' pinned x264 encoder and native Linux reader. It us
 3. Wire its **model**, **positive** and **latent** outputs to SelfLift's **model**, **positive** and **latent_image**. Keep your negative conditioning, VAE, standard Euler sampler and sigmas as in your working graph. Leave **model_hires** empty to use the same patched model in both passes.
 4. If your workflow uses a separate high-resolution checkpoint, pass that checkpoint through **H3 CodecOPSD Patch Additional Model** with the same adapter settings. Feed its output to **model_hires**. Both stages still share the positive conditioning from step 3.
 
-**(pruning only)** runs the sparse layout without adapter weights. **prune_qwen** also removes selected vision rows before the native Qwen language model, carrying their original rotary positions and DeepStack features. Disable it for a DiT-only comparison. Native Qwen conditioning is required for vision pruning. Pictures use the released image thresholds. **video_drop** sets the requested video fraction subject to the upstream codec selection rules. The console prints retained and total visual DiT rows per reference. Generated audio, reference audio, and generated video rows retain their native lengths.
+**(pruning only)** runs the sparse layout without adapter weights. **prune_qwen** also removes selected vision rows before the native Qwen language model, carrying their original rotary positions and DeepStack features. Disable it for a DiT-only comparison. Native Qwen conditioning is required for vision pruning. Pictures use the released image thresholds. **video_drop** sets the requested video fraction subject to the upstream codec selection rules. Generated audio, reference audio, and generated video rows retain their native lengths.
+
+The console reports what was culled, with lines starting `CodecOPSD`: the DiT tokens kept per reference, the Qwen vision tokens kept and the text encoder's input length, the sampled sequence length before and after pruning (once per layout, so once per SelfLift stage), and the loaded adapter.
 
 ## Validation
 

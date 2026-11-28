@@ -63,7 +63,9 @@ class ReferenceEncoder:
         self.masks.append(result.keep)
         if self.prune_vision:
             self.blocks.extend(vision_blocks(result.vlm_keep, frames))
-        LOG.info("CodecOPSD reference %d: keeping %d/%d DiT rows", len(self.masks), result.keep.sum(), result.keep.numel())
+        kept, total = int(result.keep.sum()), result.keep.numel()
+        LOG.info("CodecOPSD reference %d (%s): keeping %d/%d DiT tokens, %.0f%% culled", len(self.masks),
+                 "picture" if frames == 1 else f"video, {frames} frames", kept, total, 100 * (1 - kept / total))
         return latent
 
 

@@ -1,8 +1,12 @@
 """Map the codec grid to native Qwen vision rows, preserving its original rotary positions."""
+import logging
+
 import torch
 from torch.nn import functional as F
 from comfy.text_encoders.minimax import token_tags_from_embeds_info
 from .vendor.codec_gazer import frame_groups
+
+LOG = logging.getLogger(__name__)
 
 
 def vision_blocks(keep, frame_count):
@@ -41,6 +45,10 @@ def prune_qwen(model, original, blocks, record):
             start = entry["index"]
             rows[start:start + entry["size"]] = reduced
         record[:] = [rows]
+        vision_total = sum(e["size"] for e in images)
+        vision_kept = sum(int(rows[e["index"]:e["index"] + e["size"]].sum()) for e in images)
+        LOG.info("CodecOPSD Qwen: keeping %d/%d vision tokens, %.0f%% culled; text encoder input %d -> %d tokens",
+                 vision_kept, vision_total, 100 * (1 - vision_kept / vision_total), len(rows), int(rows.sum()))
         selected = rows.to(embeds.device)
         visual_selected = selected[vision[0]]
         tags = token_tags_from_embeds_info(len(rows), embeds_info)[rows]

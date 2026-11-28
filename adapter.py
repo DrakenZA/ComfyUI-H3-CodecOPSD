@@ -1,5 +1,7 @@
 """Route the published Diffusers adapter to the native, fused H3 projections."""
+import logging
 import math
+import os
 from functools import partial
 
 import comfy.ops
@@ -7,6 +9,8 @@ from safetensors import safe_open
 import torch
 from torch.nn import functional as F
 from .packing import ACTIVE_REFS
+
+LOG = logging.getLogger(__name__)
 
 TARGETS = {
     "attn.to_q": ("attn.qkv_proj", 0),
@@ -94,4 +98,5 @@ def attach_adapter(patcher, path, strength):
                 patcher.add_object_patch(key, partial(mlp_forward, block.mlp, patcher.get_model_object(key), fc2_factors))
         if expected != set(weights.keys()):
             raise ValueError("Unexpected tensors in the CodecOPSD adapter")
+    LOG.info("CodecOPSD adapter %s loaded at strength %g (%d blocks)", os.path.basename(path), strength, len(blocks))
 

@@ -1,4 +1,5 @@
 """Build a compact version of Comfy's native H3 layout before the transformer runs."""
+import logging
 from copy import copy
 from contextvars import ContextVar
 from functools import lru_cache
@@ -10,6 +11,7 @@ MASK = "codecopsd_visual_keep"
 TEXT = "codecopsd_text_keep"
 ROW_INDEX = "codecopsd_cond_indices"
 ACTIVE_REFS = ContextVar("codecopsd_reference_spans", default=())
+LOG = logging.getLogger(__name__)
 
 
 def compact_layout(full, masks, text_keep):
@@ -56,6 +58,11 @@ def compact_layout(full, masks, text_keep):
     layout.audio_pos = remap[full.audio_pos]
     # Includes any keyframes before the first reference.
     cond_indices = visual_keep[~full.img_update].nonzero().flatten()
+    # Cached per sampling run, so this prints once per layout rather than every step.
+    ref_full = sum(end - start for start, end, kind in full.segments if kind == "ref_img")
+    ref_kept = sum(end - start for start, end, kind in segments if kind == "ref_img")
+    LOG.info("CodecOPSD sampling: %d -> %d tokens per step (%.0f%% shorter); reference tokens %d -> %d",
+             full.seq_len, cursor, 100 * (1 - cursor / full.seq_len), ref_full, ref_kept)
     return layout, cond_indices, tuple(spans)
 
 
