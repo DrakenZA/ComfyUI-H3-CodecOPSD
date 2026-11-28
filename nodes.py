@@ -1,0 +1,141 @@
+import logging
+
+import folder_paths
+import torch
+from comfy.ldm.minimax.model import MiniMaxH3Model
+from comfy.patcher_extension import WrappersMP
+from comfy_api.latest import io
+from comfy_extras.nodes_minimax_h3 import MiniMaxH3ReferenceToVideo
+
+from .adapter import attach_adapter
+from .packing import MASK, TEXT, SparseForward, filtered_rows
+from .vision import prune_qwen, vision_blocks
+
+LOG = logging.getLogger(__name__)
+NONE = "(pruning only)"
+CATEGORY = "conditioning/MiniMax H3/CodecOPSD"
+
+
+def adapter_input():
+    choices = [n for n in folder_paths.get_filename_list("loras") if n.lower().endswith(".safetensors")]
+    return io.Combo.Input("adapter", options=[NONE, *choices],
+                          tooltip="Select codecopsd_minimax_h3_ref2va.safetensors for the trained student.")
+
+
+def patch_model(model, adapter, strength):
+    dit = model.get_model_object("diffusion_model")
+    if not isinstance(dit, MiniMaxH3Model):
+        raise ValueError("CodecOPSD needs ComfyUI's native MiniMax H3 Ref2VA model")
+    key = "diffusion_model._cond_video_rows"
+    if model.get_wrappers(WrappersMP.DIFFUSION_MODEL, "codecopsd_h3"):
+        raise ValueError("This MODEL already has the CodecOPSD patch")
+    patched = model.clone()
+    patched.add_object_patch(key, filtered_rows(patched.get_model_object(key)))
+    patched.add_wrapper_with_key(WrappersMP.DIFFUSION_MODEL, "codecopsd_h3", SparseForward())
+    if adapter != NONE and strength:
+        attach_adapter(patched, folder_paths.get_full_path_or_raise("loras", adapter), strength)
+    return patched
+
+
+class ReferenceEncoder:
+    """Observe precisely the resized and trimmed frames the native node sends to its video VAE."""
+    def __init__(self, vae, drop, prune_vision):
+        self.vae = vae
+        self.drop = drop
+        self.prune_vision = prune_vision
+        self.masks = []
+        self.blocks = []
+
+    def encode(self, pixels):
+        from .vendor.codec_gazer import gaze
+        frames = pixels.shape[0]
+        rgb = torch.empty((frames, 3, *pixels.shape[1:3]), dtype=torch.uint8, device="cpu")
+        for offset in range(0, frames, 8):
+            chunk = pixels[offset:offset + 8].detach().movedim(-1, 1).float()
+            normalized = chunk.mul(2).sub_(1).clamp_(-1, 1)
+            rgb[offset:offset + len(chunk)].copy_(normalized.add_(1).mul_(127.5).round_())
+        result = gaze(rgb[0] if frames == 1 else rgb, drop=self.drop, vlm=self.prune_vision)
+        del rgb, normalized, chunk
+        latent = self.vae.encode(pixels)
+        expected = (latent.shape[2], latent.shape[3] // 2, latent.shape[4] // 2)
+        if tuple(result.keep.shape) != expected:
+            raise ValueError(f"Codec grid {tuple(result.keep.shape)} disagrees with H3 latent grid {expected}")
+        self.masks.append(result.keep)
+        if self.prune_vision:
+            self.blocks.extend(vision_blocks(result.vlm_keep, frames))
+        LOG.info("CodecOPSD reference %d: keeping %d/%d DiT rows", len(self.masks), result.keep.sum(), result.keep.numel())
+        return latent
+
+
+class CodecOPSDReference(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        schema = MiniMaxH3ReferenceToVideo.define_schema()
+        schema.node_id = "CodecOPSDH3Reference"
+        schema.display_name = "H3 CodecOPSD Reference to Video"
+        schema.category = CATEGORY
+        schema.description = "Prepare codec-pruned Ref2VA references once for native H3 or both stages of SelfLift."
+        schema.inputs = [io.Model.Input("model"), *schema.inputs, adapter_input(),
+                         io.Float.Input("adapter_strength", default=1.0, min=0.0, max=2.0, step=0.05),
+                         io.Float.Input("video_drop", default=0.70, min=0.01, max=0.99, step=0.01,
+                                        tooltip="Requested fraction of video reference tokens to drop. Pictures use codec thresholds."),
+                         io.Boolean.Input("prune_qwen", default=True),
+                         io.Boolean.Input("enabled", default=True, tooltip="Turn off for a native H3 baseline.")]
+        schema.outputs = [io.Model.Output(display_name="model"), *schema.outputs]
+        return schema
+
+    @classmethod
+    def execute(cls, model, clip, adapter, adapter_strength, video_drop, prune_qwen, enabled, vae=None, **inputs):
+        if not enabled:
+            positive, latent = MiniMaxH3ReferenceToVideo.execute(clip=clip, vae=vae, **inputs).result
+            return io.NodeOutput(model, positive, latent)
+        if vae is None:
+            raise ValueError("Connect the H3 video VAE to encode the visual references")
+        if not any(v is not None for key in ("ref_images", "ref_videos") for v in (inputs.get(key) or {}).values()):
+            raise ValueError("Connect at least one image or video reference, or turn enabled off")
+        patched = patch_model(model, adapter, adapter_strength)
+        encoder = ReferenceEncoder(vae, video_drop, prune_qwen)
+        text_record = []
+        if prune_qwen:
+            clip = clip.clone()
+            key = "qwen3vl_32b.transformer"
+            try:
+                qwen = clip.patcher.get_model_object(key)
+            except AttributeError as exc:
+                raise ValueError("Qwen pruning needs the native MiniMax H3 CLIP. Disable prune_qwen for other encoders.") from exc
+            forward = clip.patcher.get_model_object(key + ".forward")
+            clip.patcher.add_object_patch(key + ".forward", prune_qwen(qwen, forward, encoder.blocks, text_record))
+        positive, latent = MiniMaxH3ReferenceToVideo.execute(clip=clip, vae=encoder, **inputs).result
+        if prune_qwen and not text_record:
+            raise ValueError("The text encoder skipped the CodecOPSD Qwen patch. Use native H3 CLIP or disable prune_qwen.")
+        sparse = []
+        for tensor, meta in positive:
+            masks = iter(encoder.masks)
+            refs = []
+            for ref in meta["minimax_refs"]:
+                if ref["kind"] in ("image", "video", "video_audio"):
+                    ref = {**ref, MASK: next(masks)}
+                    if text_record:
+                        if int(text_record[0].sum()) != tensor.shape[1]:
+                            raise ValueError("Pruned text length differs from the returned conditioning")
+                        ref[TEXT] = text_record[0]
+                refs.append(ref)
+            if next(masks, None) is not None:
+                raise ValueError("Visual reference count differs from H3's encoded references")
+            sparse.append([tensor, {**meta, "minimax_refs": refs}])
+        return io.NodeOutput(patched, sparse, latent)
+
+
+class CodecOPSDModel(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(node_id="CodecOPSDH3Model", display_name="H3 CodecOPSD Patch Additional Model", category=CATEGORY,
+                         description="Apply the same settings to a separate SelfLift model_hires checkpoint.",
+                         inputs=[io.Model.Input("model"), adapter_input(),
+                                 io.Float.Input("adapter_strength", default=1.0, min=0.0, max=2.0, step=0.05)],
+                         outputs=[io.Model.Output()])
+
+    @classmethod
+    def execute(cls, model, adapter, adapter_strength):
+        return io.NodeOutput(patch_model(model, adapter, adapter_strength))
+
