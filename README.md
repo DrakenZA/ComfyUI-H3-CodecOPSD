@@ -2,37 +2,19 @@
 
 Use codec-pruned image and video references with the native MiniMax H3 Ref2VA model and the SelfLift H3 sampler. The reference node computes each codec mask once. Both SelfLift stages use that mask on the reference’s original grid, even when the generation grid changes. Set **enabled** to **off** to run the native conditioning path for comparison.
 
-## Install on Colab
+## Installation
 
-Start with a working native H3 Ref2VA workflow. The integration was tested against [ComfyUI b5a432157](https://github.com/Comfy-Org/ComfyUI/commit/b5a432157de6b8884f81104cd02926adf4d597e4). It uses the H3 `PackedLayout`, `_cond_video_rows` and Qwen3-VL APIs from that revision. Use the Python environment that runs your ComfyUI. Change `comfy` below if your notebook puts ComfyUI elsewhere.
+Start with a working native H3 Ref2VA workflow. The integration was tested against [ComfyUI b5a432157](https://github.com/Comfy-Org/ComfyUI/commit/b5a432157de6b8884f81104cd02926adf4d597e4). It uses the H3 `PackedLayout`, `_cond_video_rows` and Qwen3-VL APIs from that revision.
 
-Run this cell before starting ComfyUI, or restart the ComfyUI process afterwards.
+From your ComfyUI directory on Linux, run these commands with the Python environment that runs ComfyUI.
 
-```python
-from pathlib import Path
-import subprocess, sys
-
-comfy = Path("/content/ComfyUI")
-assert (comfy / "main.py").is_file(), "Set comfy to your ComfyUI directory"
-pkg = comfy / "custom_nodes" / "ComfyUI-H3-CodecOPSD"
-if not pkg.exists():
-    subprocess.check_call(["git", "clone", "https://github.com/DrakenZA/ComfyUI-H3-CodecOPSD.git", str(pkg)])
-subprocess.check_call([sys.executable, "-m", "pip", "install", "-r", str(pkg / "requirements.txt")])
-subprocess.check_call([sys.executable, str(pkg / "tests" / "codec_smoke.py")])
+```sh
+git clone https://github.com/DrakenZA/ComfyUI-H3-CodecOPSD.git custom_nodes/ComfyUI-H3-CodecOPSD
+python -m pip install -r custom_nodes/ComfyUI-H3-CodecOPSD/requirements.txt
+python custom_nodes/ComfyUI-H3-CodecOPSD/tests/codec_smoke.py
 ```
 
-For the trained adapter, download the **Ref2VA** weights into ComfyUI's LoRA directory. The base H3 model and SelfLift come from your existing workflow.
-
-```python
-from huggingface_hub import hf_hub_download
-
-hf_hub_download(
-    repo_id="HikariDawn/CodecOPSD-H3-Ref2VA",
-    filename="codecopsd_minimax_h3_ref2va.safetensors",
-    revision="0a46b8c7376b51e08e071c253692ab9bea6c8f70",
-    local_dir=str(comfy / "models" / "loras"),
-)
-```
+For the trained adapter, save the weights in `models/loras/`, then restart ComfyUI. The base H3 model and SelfLift come from your existing workflow. [Download the Ref2VA adapter](https://huggingface.co/HikariDawn/CodecOPSD-H3-Ref2VA/resolve/0a46b8c7376b51e08e071c253692ab9bea6c8f70/codecopsd_minimax_h3_ref2va.safetensors)
 
 The package uses the authors' pinned x264 encoder and native Linux reader. It uses ComfyUI's existing PyTorch and model loader. Linux x86-64 and aarch64 reader wheels are listed in `requirements.txt`.
 
@@ -45,16 +27,16 @@ The package uses the authors' pinned x264 encoder and native Linux reader. It us
 
 **(pruning only)** runs the sparse layout without adapter weights. **prune_qwen** also removes selected vision rows before the native Qwen language model, carrying their original rotary positions and DeepStack features. Disable it for a DiT-only comparison. Native Qwen conditioning is required for vision pruning. Pictures use the released image thresholds. **video_drop** sets the requested video fraction subject to the upstream codec selection rules. The console prints retained and total visual DiT rows per reference. Generated audio, reference audio, and generated video rows retain their native lengths.
 
-## Colab validation
+## Validation
 
 Run once with **enabled off**, then with **enabled on**, using a fixed seed, prompt, reference clip and sampler settings. Compare reference fidelity, motion, peak memory and denoising time. Measure conditioning separately if you want to distinguish first-run codec/Qwen cost from sampling time. If testing a separate high-resolution model, bypass its additional patch for the baseline as well.
 
-Local checks used CPU only. The Linux codec smoke test covers a picture and videos of 5 and 22 frames. The integration tests use native H3 code with miniature weights, dense and sparse references, two target sizes, text position checks and a synthetic adapter using the published 50-block key format. Real checkpoint output quality, VRAM use and Colab speed still need a generation run. LoRA factors are stored on the host and cast per active projection, which can affect timing on offloaded models. The supported path is the native Ref2VA reference node. Draken window-generated references, HyperFlow's separate compressed transformer and H3-Image have different integration paths.
+Local checks used CPU only. The Linux codec smoke test covers a picture and videos of 5 and 22 frames. The integration tests use native H3 code with miniature weights, dense and sparse references, two target sizes, text position checks and a synthetic adapter using the published 50-block key format. Output quality, VRAM use and denoising speed still need to be measured with a full checkpoint. LoRA factors are stored on the host and cast per active projection, which can affect timing on offloaded models. The supported path is the native Ref2VA reference node. Draken window-generated references, HyperFlow's separate compressed transformer and H3-Image have different integration paths.
 
-To run the native CPU checks after installation:
+Run the native CPU checks from the ComfyUI directory.
 
-```python
-subprocess.check_call([sys.executable, str(pkg / "tests" / "test_cpu.py")])
+```sh
+python custom_nodes/ComfyUI-H3-CodecOPSD/tests/test_cpu.py
 ```
 
 ## Credits and license
