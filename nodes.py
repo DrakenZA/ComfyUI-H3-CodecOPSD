@@ -45,12 +45,12 @@ def patch_model(model, adapter, strength):
 
 class ReferenceEncoder:
     """Observe precisely the resized and trimmed frames the native node sends to its video VAE."""
-    def __init__(self, vae, drop, prune_vision, label="reference", pictures=True):
+    def __init__(self, vae, drop, prune_vision, label="reference", pictures="prune"):
         self.vae = vae
         self.drop = drop
         self.prune_vision = prune_vision
         self.label = label
-        self.pictures = pictures
+        self.pictures = pictures  # "prune", "keep" (all-kept mask) or "native" (no mask)
         self.masks = []
         self.blocks = []
         self.latents = []
@@ -58,8 +58,17 @@ class ReferenceEncoder:
     def encode(self, pixels):
         from .vendor.codec_gazer import gaze
         frames = pixels.shape[0]
-        if frames == 1 and not self.pictures:
-            return self.vae.encode(pixels)
+        if frames == 1 and self.pictures != "prune":
+            latent = self.vae.encode(pixels)
+            if self.pictures == "keep":
+                keep = torch.ones((latent.shape[2], latent.shape[3] // 2, latent.shape[4] // 2), dtype=torch.bool)
+                self.masks.append(keep)
+                self.latents.append(latent)
+                if self.prune_vision:
+                    self.blocks.append(keep[0])
+                LOG.info("CodecOPSD %s %d (picture): keeping all %d DiT tokens, pruning off for pictures",
+                         self.label, len(self.masks), keep.numel())
+            return latent
         rgb = torch.empty((frames, 3, *pixels.shape[1:3]), dtype=torch.uint8, device="cpu")
         for offset in range(0, frames, 8):
             chunk = pixels[offset:offset + 8].detach().movedim(-1, 1).float()
@@ -94,12 +103,15 @@ class CodecOPSDReference(io.ComfyNode):
                          io.Float.Input("video_drop", default=0.70, min=0.01, max=0.99, step=0.01,
                                         tooltip="Requested fraction of video reference tokens to drop. Pictures use codec thresholds."),
                          io.Boolean.Input("prune_qwen", default=True),
-                         io.Boolean.Input("enabled", default=True, tooltip="Turn off for a native H3 baseline.")]
+                         io.Boolean.Input("enabled", default=True, tooltip="Turn off for a native H3 baseline."),
+                         io.Boolean.Input("prune_images", default=True,
+                                          tooltip="Off keeps every token of picture references, for the DiT and Qwen. Videos are still pruned.")]
         schema.outputs = [io.Model.Output(display_name="model"), *schema.outputs]
         return schema
 
     @classmethod
-    def execute(cls, model, clip, adapter, adapter_strength, video_drop, prune_qwen, enabled, vae=None, **inputs):
+    def execute(cls, model, clip, adapter, adapter_strength, video_drop, prune_qwen, enabled, vae=None,
+                prune_images=True, **inputs):
         if not enabled:
             positive, latent = MiniMaxH3ReferenceToVideo.execute(clip=clip, vae=vae, **inputs).result
             return io.NodeOutput(model, positive, latent)
@@ -108,7 +120,7 @@ class CodecOPSDReference(io.ComfyNode):
         if not any(v is not None for key in ("ref_images", "ref_videos") for v in (inputs.get(key) or {}).values()):
             raise ValueError("Connect at least one image or video reference, or turn enabled off")
         patched = patch_model(model, adapter, adapter_strength)
-        encoder = ReferenceEncoder(vae, video_drop, prune_qwen)
+        encoder = ReferenceEncoder(vae, video_drop, prune_qwen, pictures="prune" if prune_images else "keep")
         text_record = []
         if prune_qwen:
             clip = clip.clone()
@@ -165,7 +177,7 @@ class CodecOPSDAddGuide(io.ComfyNode):
         native = dict(positive=positive, vae=vae, image=image, **inputs)
         if not enabled or image is None or vae is None:
             return io.NodeOutput(model, *MiniMaxH3AddGuide.execute(**native).result)
-        encoder = ReferenceEncoder(vae, video_drop, False, label="guide", pictures=False)
+        encoder = ReferenceEncoder(vae, video_drop, False, label="guide", pictures="native")
         (guided,) = MiniMaxH3AddGuide.execute(**dict(native, vae=encoder)).result
         if not encoder.masks:
             LOG.info("CodecOPSD guide: single-image guides stay dense")

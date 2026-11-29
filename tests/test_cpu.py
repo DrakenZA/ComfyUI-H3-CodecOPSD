@@ -116,6 +116,13 @@ class CPUChecks(unittest.TestCase):
             self.assertIs(model,args["model"])
             self.assertNotIn(packing.MASK, baseline[0][1]["minimax_refs"][0])
             self.assertEqual(calls,[(torch.uint8,(3,64,64)),(torch.uint8,(5,3,64,64))])
+            # prune_images off: the picture keeps every token without a codec pass; the video is still pruned.
+            _, kept, _ = nodes.CodecOPSDReference.execute(enabled=True,prune_images=False,**args).result
+            picture, video = (r[packing.MASK] for r in kept[0][1]["minimax_refs"])
+            self.assertTrue(picture.all())
+            self.assertEqual(tuple(picture.shape),(1,2,2))
+            self.assertFalse(video.all())
+            self.assertEqual(calls[2:],[(torch.uint8,(5,3,64,64))])
 
         # prune_qwen on: the Qwen forward patch is installed (this fake CLIP never calls it, so the node
         # must stop with its own "skipped" error rather than fail while building the patch).
