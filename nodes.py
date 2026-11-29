@@ -5,10 +5,10 @@ import torch
 from comfy.ldm.minimax.model import MiniMaxH3Model
 from comfy.patcher_extension import WrappersMP
 from comfy_api.latest import io
-from comfy_extras.nodes_minimax_h3 import MiniMaxH3ReferenceToVideo
+from comfy_extras.nodes_minimax_h3 import MiniMaxH3AddGuide, MiniMaxH3ReferenceToVideo
 
 from .adapter import attach_adapter
-from .packing import MASK, TEXT, SparseForward, filtered_rows
+from .packing import GUIDE_ADAPTER, MASK, TEXT, SparseForward, filtered_rows
 from .vision import prune_qwen as qwen_pruning_forward, vision_blocks
 
 LOG = logging.getLogger(__name__)
@@ -23,32 +23,43 @@ def adapter_input():
 
 
 def patch_model(model, adapter, strength):
+    """Patch once; a MODEL already patched by another CodecOPSD node passes through if its settings match."""
+    settings = (adapter, strength) if adapter != NONE and strength else (NONE, 0)
+    existing = model.get_wrappers(WrappersMP.DIFFUSION_MODEL, "codecopsd_h3")
+    if existing:
+        if any(getattr(w, "settings", None) != settings for w in existing):
+            raise ValueError("This MODEL is already patched by another CodecOPSD node with a different adapter "
+                             "or strength. Use the same adapter settings on both nodes.")
+        return model
     dit = model.get_model_object("diffusion_model")
     if not isinstance(dit, MiniMaxH3Model):
-        raise ValueError("CodecOPSD needs ComfyUI's native MiniMax H3 Ref2VA model")
+        raise ValueError("CodecOPSD needs ComfyUI's native MiniMax H3 model")
     key = "diffusion_model._cond_video_rows"
-    if model.get_wrappers(WrappersMP.DIFFUSION_MODEL, "codecopsd_h3"):
-        raise ValueError("This MODEL already has the CodecOPSD patch")
     patched = model.clone()
     patched.add_object_patch(key, filtered_rows(patched.get_model_object(key)))
-    patched.add_wrapper_with_key(WrappersMP.DIFFUSION_MODEL, "codecopsd_h3", SparseForward())
-    if adapter != NONE and strength:
+    patched.add_wrapper_with_key(WrappersMP.DIFFUSION_MODEL, "codecopsd_h3", SparseForward(settings))
+    if settings[0] != NONE:
         attach_adapter(patched, folder_paths.get_full_path_or_raise("loras", adapter), strength)
     return patched
 
 
 class ReferenceEncoder:
     """Observe precisely the resized and trimmed frames the native node sends to its video VAE."""
-    def __init__(self, vae, drop, prune_vision):
+    def __init__(self, vae, drop, prune_vision, label="reference", pictures=True):
         self.vae = vae
         self.drop = drop
         self.prune_vision = prune_vision
+        self.label = label
+        self.pictures = pictures
         self.masks = []
         self.blocks = []
+        self.latents = []
 
     def encode(self, pixels):
         from .vendor.codec_gazer import gaze
         frames = pixels.shape[0]
+        if frames == 1 and not self.pictures:
+            return self.vae.encode(pixels)
         rgb = torch.empty((frames, 3, *pixels.shape[1:3]), dtype=torch.uint8, device="cpu")
         for offset in range(0, frames, 8):
             chunk = pixels[offset:offset + 8].detach().movedim(-1, 1).float()
@@ -61,10 +72,11 @@ class ReferenceEncoder:
         if tuple(result.keep.shape) != expected:
             raise ValueError(f"Codec grid {tuple(result.keep.shape)} disagrees with H3 latent grid {expected}")
         self.masks.append(result.keep)
+        self.latents.append(latent)
         if self.prune_vision:
             self.blocks.extend(vision_blocks(result.vlm_keep, frames))
         kept, total = int(result.keep.sum()), result.keep.numel()
-        LOG.info("CodecOPSD reference %d (%s): keeping %d/%d DiT tokens, %.0f%% culled", len(self.masks),
+        LOG.info("CodecOPSD %s %d (%s): keeping %d/%d DiT tokens, %.0f%% culled", self.label, len(self.masks),
                  "picture" if frames == 1 else f"video, {frames} frames", kept, total, 100 * (1 - kept / total))
         return latent
 
@@ -126,6 +138,48 @@ class CodecOPSDReference(io.ComfyNode):
                 raise ValueError("Visual reference count differs from H3's encoded references")
             sparse.append([tensor, {**meta, "minimax_refs": refs}])
         return io.NodeOutput(patched, sparse, latent)
+
+
+class CodecOPSDAddGuide(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        schema = MiniMaxH3AddGuide.define_schema()
+        schema.node_id = "CodecOPSDH3AddGuide"
+        schema.display_name = "H3 CodecOPSD Add Guide (experimental)"
+        schema.category = CATEGORY
+        schema.description = ("Native Add Guide with codec pruning of a video guide's tokens. Experimental: the adapter "
+                              "was trained on Ref2VA references, not guides. Single-image and audio guides stay dense.")
+        schema.inputs = [io.Model.Input("model"), *schema.inputs, adapter_input(),
+                         io.Float.Input("adapter_strength", default=1.0, min=0.0, max=2.0, step=0.05),
+                         io.Float.Input("video_drop", default=0.70, min=0.01, max=0.99, step=0.01,
+                                        tooltip="Requested fraction of the guide clip's tokens to drop."),
+                         io.Boolean.Input("adapter_on_guide", default=False,
+                                          tooltip="Also run the adapter on this guide's kept tokens. Untrained for guides: compare both."),
+                         io.Boolean.Input("enabled", default=True, tooltip="Turn off for the native Add Guide.")]
+        schema.outputs = [io.Model.Output(display_name="model"), *schema.outputs]
+        return schema
+
+    @classmethod
+    def execute(cls, model, positive, adapter, adapter_strength, video_drop, adapter_on_guide, enabled,
+                vae=None, image=None, **inputs):
+        native = dict(positive=positive, vae=vae, image=image, **inputs)
+        if not enabled or image is None or vae is None:
+            return io.NodeOutput(model, *MiniMaxH3AddGuide.execute(**native).result)
+        encoder = ReferenceEncoder(vae, video_drop, False, label="guide", pictures=False)
+        (guided,) = MiniMaxH3AddGuide.execute(**dict(native, vae=encoder)).result
+        if not encoder.masks:
+            LOG.info("CodecOPSD guide: single-image guides stay dense")
+            return io.NodeOutput(model, guided)
+        patched = patch_model(model, adapter, adapter_strength)
+        mask, latent = encoder.masks[0], encoder.latents[0]
+        sparse = []
+        for tensor, meta in guided:
+            keyframes = list(meta["minimax_keyframes"])
+            if keyframes[-1].get("latent") is not latent:
+                raise ValueError("Native Add Guide did not append the encoded guide last")
+            keyframes[-1] = {**keyframes[-1], MASK: mask, GUIDE_ADAPTER: adapter_on_guide}
+            sparse.append([tensor, {**meta, "minimax_keyframes": keyframes}])
+        return io.NodeOutput(patched, sparse)
 
 
 class CodecOPSDModel(io.ComfyNode):

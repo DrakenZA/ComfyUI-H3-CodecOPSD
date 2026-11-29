@@ -27,13 +27,23 @@ The package uses the authors' pinned x264 encoder and native Linux reader. It us
 
 **(pruning only)** runs the sparse layout without adapter weights. **prune_qwen** also removes selected vision rows before the native Qwen language model, carrying their original rotary positions and DeepStack features. Disable it for a DiT-only comparison. Native Qwen conditioning is required for vision pruning. Pictures use the released image thresholds. **video_drop** sets the requested video fraction subject to the upstream codec selection rules. Generated audio, reference audio, and generated video rows retain their native lengths.
 
-The console reports what was culled, with lines starting `CodecOPSD`: the DiT tokens kept per reference, the Qwen vision tokens kept and the text encoder's input length, the sampled sequence length before and after pruning (once per layout, so once per SelfLift stage), and the loaded adapter.
+The console reports what was culled, with lines starting `CodecOPSD`: the DiT tokens kept per reference or guide, the Qwen vision tokens kept and the text encoder's input length, the sampled sequence length before and after pruning with the reference and guide token counts (once per layout, so once per SelfLift stage), and the loaded adapter.
+
+## Video guides (experimental)
+
+**H3 CodecOPSD Add Guide (experimental)** replaces **Add Guide for MiniMax H3** and prunes the tokens of a guide clip (5 or more frames). Its inputs match the native node, plus **model**, the adapter settings, **video_drop**, **adapter_on_guide** and **enabled**. Wire its **model** and **positive** outputs onward. Several guide nodes can be chained.
+
+- A guide clip adds as many tokens as the frames it covers at the output resolution, so pruning long guides shortens the sequence the most.
+- The published adapter was trained on Ref2VA references, not on guides. **adapter_on_guide** off (the default) prunes the guide without changing how it is processed. On also runs the adapter on the guide's kept tokens. Compare both against **enabled off**.
+- Single-image and audio guides stay dense. With context windows, the cropped guides of each window also stay dense.
+- The guide node and the reference node can patch the same MODEL. When both are used, give them the same adapter and strength.
+- Not supported with SelfLift: its high-resolution stage needs separate guide handling.
 
 ## Validation
 
 Run once with **enabled off**, then with **enabled on**, using a fixed seed, prompt, reference clip and sampler settings. Compare reference fidelity, motion, peak memory and denoising time. Measure conditioning separately if you want to distinguish first-run codec/Qwen cost from sampling time. If testing a separate high-resolution model, bypass its additional patch for the baseline as well.
 
-Local checks used CPU only. The Linux codec smoke test covers a picture and videos of 5 and 22 frames. The integration tests use native H3 code with miniature weights, dense and sparse references, two target sizes, text position checks and a synthetic adapter using the published 50-block key format. Output quality, VRAM use and denoising speed still need to be measured with a full checkpoint. LoRA factors are stored on the host and cast per active projection, which can affect timing on offloaded models. The supported path is the native Ref2VA reference node. Draken window-generated references, HyperFlow's separate compressed transformer and H3-Image have different integration paths.
+Local checks used CPU only. The Linux codec smoke test covers a picture and videos of 5 and 22 frames. The integration tests use native H3 code with miniature weights, dense and sparse references, two target sizes, text position checks and a synthetic adapter using the published 50-block key format. Output quality, VRAM use and denoising speed still need to be measured with a full checkpoint. LoRA factors are stored on the host and cast per active projection, which can affect timing on offloaded models. The supported path is the native Ref2VA reference node. The guide node is covered by the same miniature tests but has no trained adapter. Draken window-generated references, HyperFlow's separate compressed transformer and H3-Image have different integration paths.
 
 Run the native CPU checks from the ComfyUI directory.
 

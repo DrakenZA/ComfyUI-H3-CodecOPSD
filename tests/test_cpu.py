@@ -18,6 +18,7 @@ args.cpu = True
 
 import torch
 import comfy.ops
+from comfy.nested_tensor import NestedTensor
 from comfy.model_patcher import ModelPatcher
 from comfy.ldm.minimax.model import MLP, MiniMaxH3Model, PackedLayout
 from safetensors.torch import save_file
@@ -31,13 +32,45 @@ spec.loader.exec_module(package)
 from codecopsd_test_package import packing, adapter, nodes, vision
 
 
+def tiny_h3():
+    torch.manual_seed(7)
+    dit = MiniMaxH3Model(hidden_size=16,num_layers=2,token_refiner_num_layers=0,
+                         num_attention_heads=2,attention_head_dim=8,ffn_hidden_size=32,
+                         timestep_input_dim=8,time_embed_hidden_size=16,time_embed_dim=8,
+                         rope_inv_freq_len=1, dtype=torch.float32, device="cpu", operations=comfy.ops.manual_cast)
+    with torch.no_grad():
+        for param in dit.parameters():
+            param.normal_(std=.04)
+        dit.rope.inv_freq.fill_(1.)
+    dit.requires_grad_(False)
+    holder = torch.nn.Module()
+    holder.diffusion_model = dit
+    cpu = torch.device("cpu")
+    return dit, ModelPatcher(holder, cpu, cpu)
+
+
+class FakeVAE:
+    def encode(self, pixels):
+        f, h, w, _ = pixels.shape
+        return torch.zeros(1,24,1 if f == 1 else 2,h//16,w//16)
+
+
+def fake_gaze(calls):
+    def gaze(rgb, **kwargs):
+        calls.append((rgb.dtype,tuple(rgb.shape)))
+        mask = torch.ones(1 if rgb.ndim==3 else 2,2,2,dtype=torch.bool)
+        mask[:,0,1] = False
+        return SimpleNamespace(keep=mask,vlm_keep=None)
+    return gaze
+
+
 class CPUChecks(unittest.TestCase):
     def test_registration(self):
         ext = asyncio.run(package.comfy_entrypoint())
         classes = asyncio.run(ext.get_node_list())
         for node in classes:
             self.assertTrue(node.GET_SCHEMA().node_id)
-        self.assertEqual(len(classes), 2)
+        self.assertEqual(len(classes), 3)
 
     def test_qwen_positions_and_features(self):
         mask = torch.tensor([[True, False], [False, True]])
@@ -61,21 +94,14 @@ class CPUChecks(unittest.TestCase):
 
     def test_native_reference_node_wiring(self):
         # Native sizing, trimming, conditioning and output routing with tiny encoder doubles.
-        class VAE:
-            def encode(self, pixels):
-                f, h, w, _ = pixels.shape
-                return torch.zeros(1,24,1 if f == 1 else 2,h//16,w//16)
+        VAE = FakeVAE
         class Clip:
             def tokenize(self, prompt, minimax_ref_items):
                 return prompt
             def encode_from_tokens_scheduled(self, tokens):
                 return [[torch.zeros(1,4,16),{}]]
         calls = []
-        def gaze(rgb, **kwargs):
-            calls.append((rgb.dtype,tuple(rgb.shape)))
-            mask = torch.ones(1 if rgb.ndim==3 else 2,2,2,dtype=torch.bool)
-            mask[:,0,1] = False
-            return SimpleNamespace(keep=mask,vlm_keep=None)
+        gaze = fake_gaze(calls)
         args = dict(model=object(),clip=Clip(),vae=VAE(),adapter=nodes.NONE,adapter_strength=1.,
                     video_drop=.7,prune_qwen=False,prompt="test",width=64,height=64,length=22,
                     ref_images={"ref_image_1":torch.rand(1,64,64,3)},
@@ -114,21 +140,88 @@ class CPUChecks(unittest.TestCase):
                 nodes.CodecOPSDReference.execute(enabled=True,**dict(args,clip=clip,prune_qwen=True))
         self.assertTrue(callable(clip.patcher.patches["qwen3vl_32b.transformer.forward"]))
 
+    def test_guide_node_wiring(self):
+        calls = []
+        video = torch.zeros(1,24,7,4,4)  # 22 pixel frames at 64x64
+        latent = {"samples": NestedTensor([video, torch.zeros(1,32,2,37)])}
+        args = dict(model=object(),positive=[[torch.zeros(1,4,16),{}]],latent=latent,frame_idx=0,vae=FakeVAE(),
+                    adapter=nodes.NONE,adapter_strength=1.,video_drop=.7,adapter_on_guide=True)
+        with patch.object(nodes,"patch_model",return_value="patched"), patch(
+                "codecopsd_test_package.vendor.codec_gazer.gaze",fake_gaze(calls)):
+            model, cond = nodes.CodecOPSDAddGuide.execute(enabled=True,image=torch.rand(8,64,64,3),**args).result
+            self.assertEqual(model,"patched")
+            guide = cond[0][1]["minimax_keyframes"][-1]
+            self.assertEqual(tuple(guide[packing.MASK].shape),(2,2,2))
+            self.assertTrue(guide[packing.GUIDE_ADAPTER])
+            self.assertEqual(calls,[(torch.uint8,(5,3,64,64))])
+            # A second guide chains after the first and keeps the first one's mask.
+            _, chained = nodes.CodecOPSDAddGuide.execute(enabled=True,image=torch.rand(5,64,64,3),
+                                                         **dict(args,positive=cond,frame_idx=17)).result
+            self.assertEqual([packing.MASK in k for k in chained[0][1]["minimax_keyframes"]],[True,True])
+            for image, enabled in ((torch.rand(1,64,64,3),True),(torch.rand(8,64,64,3),False)):
+                model, dense = nodes.CodecOPSDAddGuide.execute(enabled=enabled,image=image,**args).result
+                self.assertIs(model,args["model"])
+                self.assertNotIn(packing.MASK,dense[0][1]["minimax_keyframes"][-1])
+            self.assertEqual(len(calls),2)
+
+    def test_guide_layout(self):
+        kf = {"resolved_frame_index":0,"latent":torch.zeros(1,24,2,4,4)}
+        r = {"kind":"image","latent_h":4,"latent_w":4}
+        full = PackedLayout(3,2,4,4,2,keyframes=[kf],refs=[r])
+        guide = torch.tensor([1,0,0,1,0,1,1,0],dtype=torch.bool)
+        ref = torch.tensor([0,1,1,1],dtype=torch.bool)
+        cond = next(s for s in full.segments if s[2]=="cond")
+        self.assertEqual(cond[:2],(3,11))
+        dense_ref = torch.ones(4,dtype=torch.bool)
+        for refs, guides, kept_ref, spans in [((),((guide,True),),dense_ref,((3,7),)),
+                                              ((),((guide,False),),dense_ref,()),
+                                              ((ref,),((guide,False),),ref,((7,10),)),
+                                              ((ref,),(None,),ref,((11,14),))]:
+            kept_guide = guide if guides[0] else torch.ones(8,dtype=torch.bool)
+            short, indices, got = packing.compact_layout(full,refs,None,guides)
+            chosen = torch.cat([torch.ones(3,dtype=torch.bool),kept_guide,kept_ref,
+                                torch.ones(full.seq_len-15,dtype=torch.bool)])
+            torch.testing.assert_close(short.position_ids,full.position_ids[chosen])
+            self.assertEqual(indices.tolist(),torch.cat([kept_guide,kept_ref]).nonzero().flatten().tolist())
+            self.assertEqual(got,spans)
+            self.assertEqual(short.seq_len,int(chosen.sum()))
+        with self.assertRaisesRegex(ValueError,"guide masks"):
+            packing.compact_layout(full,(),None,())
+
+    def test_native_forward_guide(self):
+        dit, patcher = tiny_h3()
+        fork = nodes.patch_model(patcher, nodes.NONE, 1.)
+        self.assertIs(nodes.patch_model(fork, nodes.NONE, 1.), fork)
+        with self.assertRaisesRegex(ValueError,"already patched"):
+            nodes.patch_model(fork, "other.safetensors", 1.)
+        fork.patch_model(load_weights=False)
+        ctx, t = torch.randn(1,4,16), torch.tensor([450.])
+        kf = {"resolved_frame_index":5,"latent":torch.randn(1,24,2,4,4)}
+        mask = torch.tensor([1,0,0,1,0,1,1,0],dtype=torch.bool).reshape(2,2,2)
+        payload = dict(keyframes=[kf],cond_video_latents=[kf["latent"]],cond_audio_latents=[],seed=3)
+        x = [torch.randn(1,24,7,4,4), torch.randn(1,32,2,37)]
+        try:
+            with torch.inference_mode():
+                dense = dit(x,t,ctx,{},minimax_payload=payload)
+                def run(keep, adapt=False):
+                    options = {"wrappers":fork.wrappers}
+                    g = dict(kf, **{packing.MASK:keep, packing.GUIDE_ADAPTER:adapt})
+                    outputs = dit(x,t,ctx,options,minimax_payload=dict(payload,keyframes=[g]))
+                    return outputs, options["minimax_h3_layout"]
+                identical, full = run(torch.ones_like(mask))
+                for a,b in zip(dense,identical):
+                    torch.testing.assert_close(a,b,rtol=0,atol=0)
+                sparse, compact = run(mask, adapt=True)
+                self.assertEqual(full.seq_len - compact.seq_len, 4)
+                self.assertEqual([v.shape for v in sparse],[v.shape for v in dense])
+                self.assertTrue(all(v.isfinite().all() for v in sparse))
+                self.assertFalse(torch.equal(sparse[0],dense[0]))
+                self.assertEqual(packing.ACTIVE_REFS.get(), ())
+        finally:
+            fork.unpatch_model(unpatch_weights=False)
+
     def test_native_forward_both_stages(self):
-        torch.manual_seed(7)
-        dit = MiniMaxH3Model(hidden_size=16,num_layers=2,token_refiner_num_layers=0,
-                             num_attention_heads=2,attention_head_dim=8,ffn_hidden_size=32,
-                             timestep_input_dim=8,time_embed_hidden_size=16,time_embed_dim=8,
-                             rope_inv_freq_len=1, dtype=torch.float32, device="cpu", operations=comfy.ops.manual_cast)
-        with torch.no_grad():
-            for param in dit.parameters():
-                param.normal_(std=.04)
-            dit.rope.inv_freq.fill_(1.)
-        dit.requires_grad_(False)
-        holder = torch.nn.Module()
-        holder.diffusion_model = dit
-        cpu = torch.device("cpu")
-        patcher = ModelPatcher(holder, cpu, cpu)
+        dit, patcher = tiny_h3()
         fork = nodes.patch_model(patcher, nodes.NONE, 1.)
         fork.patch_model(load_weights=False)
         ctx, t = torch.randn(1,4,16), torch.tensor([450.])
